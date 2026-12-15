@@ -69,6 +69,7 @@ class SimTruth:
         self.latest: dict = {}
         self._contacts: list[tuple[float, dict]] = []
         self._bottle: list[tuple[float, np.ndarray, float]] = []  # t, world xyz, upright
+        self._clock: list[tuple[float, float, float]] = []  # t, sim time, pelvis height
         self._stop = threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -83,6 +84,10 @@ class SimTruth:
             truth = message.get("sim_truth", {})
             with self._lock:
                 self.latest = truth
+                if "sim_time" in truth:
+                    self._clock.append(
+                        (time.monotonic(), float(truth["sim_time"]), float(truth.get("pelvis_z", 1.0)))
+                    )
                 if truth.get("contacts"):
                     self._contacts.append((time.monotonic(), truth["contacts"]))
                 if "aspire_bottle_world" in truth:
@@ -118,6 +123,30 @@ class SimTruth:
         """The bottle's world position and uprightness (cos of its tilt) since ``since``."""
         with self._lock:
             return [row for row in self._bottle if row[0] >= since]
+
+    def health(self, since: float) -> dict[str, float]:
+        """Since ``since``: the lowest pelvis height and the slowest 1 s of sim time per wall
+        second. SONIC runs on the wall clock and loses its balance when the sim falls behind.
+        Unrounded, for thresholds; NaN when there is no sample or no full second, which a
+        caller must treat as unhealthy. ``max_gap_s``, the longest stretch without a sample
+        (from ``since`` to now), says whether the stream covered the whole span at all.
+        """
+        with self._lock:
+            rows = [row for row in self._clock if row[0] >= since]
+        rates, j = [], 0
+        for t, s, _ in rows:
+            # the window starts at the newest sample at least 1 s old, so sparse samples
+            # widen it instead of leaving none full
+            while j + 1 < len(rows) and rows[j + 1][0] <= t - 1.0:
+                j += 1
+            if t - rows[j][0] >= 1.0:
+                rates.append((s - rows[j][1]) / (t - rows[j][0]))
+        stamps = [since, *(t for t, _, _ in rows), time.monotonic()]
+        return {
+            "lowest_pelvis_m": min((z for _, _, z in rows), default=float("nan")),
+            "slowest_rtf": min(rates, default=float("nan")),
+            "max_gap_s": max(b - a for a, b in zip(stamps, stamps[1:])),
+        }
 
     def close(self) -> None:
         self._stop.set()
