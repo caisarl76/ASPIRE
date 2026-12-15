@@ -224,9 +224,53 @@ def test_hold_heading_relatches_instead_of_commanding_a_large_turn():
     try:
         client._facing_yaw(_at(0.0))
         assert client._facing_yaw(_at(0.7)) == pytest.approx(0.7)  # past 0.5 rad: follow
-        # an unknown heading (planner re-initialising) drops the latch
+        # an unknown heading (planner re-initialising) sends the planner's zero but keeps the latch
         assert client._facing_yaw(_feedback(base_quat=_quat_yaw(0.2))) == 0.0
-        assert client._facing_yaw(_at(0.3)) == pytest.approx(0.3)
+        assert client._facing_yaw(_at(0.3)) == pytest.approx(0.7)
+    finally:
+        client.close()
+
+
+def test_hold_heading_does_not_chase_the_yaw_of_a_tilted_robot():
+    from dataclasses import replace
+
+    def tilted(yaw: float, roll: float) -> dict:  # Rz(yaw) Rx(roll): heading still `yaw`
+        c, s, ca, sa = np.cos(yaw / 2), np.sin(yaw / 2), np.cos(roll / 2), np.sin(roll / 2)
+        return {**_at(yaw), "base_quat": [c * ca, c * sa, s * sa, s * ca]}
+
+    client = SonicZmqBodyClient(replace(_cfg(5775), hold_heading=True))
+    try:
+        client._facing_yaw(_at(0.0))
+        # stumbling (0.4 rad tilt), the yaw swings past 0.5 rad: keep the facing, no replan
+        assert client._facing_yaw(tilted(0.7, 0.4)) == pytest.approx(0.0)
+        assert client._facing_yaw(tilted(-0.6, 0.4)) == pytest.approx(0.0)
+        # upright again and still turned: follow it once
+        assert client._facing_yaw(tilted(0.7, 0.05)) == pytest.approx(0.7)
+    finally:
+        client.close()
+
+
+def test_hold_heading_keeps_its_latch_through_a_reference_loss_while_tilted():
+    from dataclasses import replace
+
+    def pose(yaw: float, roll: float, ref: float | None) -> dict:
+        c, s, ca, sa = np.cos(yaw / 2), np.sin(yaw / 2), np.cos(roll / 2), np.sin(roll / 2)
+        q = [c * ca, c * sa, s * sa, s * ca]
+        if ref is None:  # planner re-initialising: reference inactive
+            return _feedback(base_quat=q, reference_heading_quat=_quat_yaw(0.0), planner_reference_active=[0])
+        return _feedback(base_quat=q, reference_heading_quat=_quat_yaw(ref), planner_reference_active=[1])
+
+    client = SonicZmqBodyClient(replace(_cfg(5776), hold_heading=True))
+    try:
+        assert client._facing_yaw(pose(0.2, 0.0, 0.0)) == pytest.approx(0.2)  # latched upright
+        assert client._facing_yaw(pose(0.9, 0.4, 0.0)) == pytest.approx(0.2)  # stumbling: held
+        assert client._facing_yaw(pose(0.9, 0.4, None)) == 0.0  # reference lost: planner zero
+        # back with a reset reference (zero now at IMU 0.3), still tilted: the held IMU
+        # heading, re-expressed in the new frame, not the stumbling yaw
+        assert client._facing_yaw(pose(0.9, 0.4, 0.3)) == pytest.approx(-0.1)
+        assert client._facing_yaw(pose(0.9, 0.05, 0.3)) == pytest.approx(0.6)  # upright: relatch once
+        client.send_start()  # only a new engage clears the latch
+        assert client._facing_yaw(pose(-0.4, 0.0, 0.0)) == pytest.approx(-0.4)
     finally:
         client.close()
 

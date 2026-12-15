@@ -17,12 +17,15 @@ arms:
     joint_names: [left_shoulder_pitch_joint, left_shoulder_roll_joint, left_shoulder_yaw_joint, left_elbow_joint, left_wrist_roll_joint, left_wrist_pitch_joint, left_wrist_yaw_joint]
     lower: [-3.0892, -1.5882, -2.618, -1.0472, -1.972222054, -1.614429558, -1.614429558]
     upper: [2.6704, 2.2515, 2.618, 2.0944, 1.972222054, 1.614429558, 1.614429558]
-    home_joints: [0.2, 0.2, 0.0, 0.6, 0.0, 0.0, 0.0]
+    # Shoulders rolled out 0.2 rad from the lab's Home: there the right hand starts 0.8 cm
+    # inside the case's near corner (full-body model), here 5.7 cm clear (left 9.8 cm), and
+    # 1 cm farther from the legs. Sim only until checked on the robot.
+    home_joints: [0.2, 0.4, 0.0, 0.6, 0.0, 0.0, 0.0]
   right:
     joint_names: [right_shoulder_pitch_joint, right_shoulder_roll_joint, right_shoulder_yaw_joint, right_elbow_joint, right_wrist_roll_joint, right_wrist_pitch_joint, right_wrist_yaw_joint]
     lower: [-3.0892, -2.2515, -2.618, -1.0472, -1.972222054, -1.614429558, -1.614429558]
     upper: [2.6704, 1.5882, 2.618, 2.0944, 1.972222054, 1.614429558, 1.614429558]
-    home_joints: [0.2, -0.2, 0.0, 0.6, 0.0, 0.0, 0.0]
+    home_joints: [0.2, -0.4, 0.0, 0.6, 0.0, 0.0, 0.0]
 
 hands:
   left:
@@ -59,6 +62,13 @@ controller:
   control_frequency_hz: 50
   command_stream_hz: 50
   max_joint_step_rad: 0.03
+  # 0.2 rad/s: the waist engage seeds from the hanging robot (pitch up to 0.37 rad) straightens
+  # over ~1.9 s of the first Home, not 0.2 s (that snap is a suspected cause of the 11-12
+  # stumble; no state trace ties it to the fall)
+  max_waist_step_rad: 0.004
+  # and each trajectory eases the waist to its target like the arms; the step above
+  # stays as the guard for short and zero-length moves
+  ease_waist: true
   final_joint_tolerance_rad: 0.03
   # SONIC reaches a steady fraction of a commanded end-effector move (sim2sim:
   # 1-3 cm short). Each round re-plans to the last command plus the measured

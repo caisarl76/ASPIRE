@@ -72,3 +72,13 @@ def test_sim_profile_uses_its_own_ports():
     np.testing.assert_array_equal(
         sim.camera.base_from_camera, load_g1_station_config("g1-222").camera.base_from_camera
     )
+
+
+def test_a_quoted_flag_is_refused_not_read_as_true(tmp_path):
+    # bool("false") is True: a quoted value must not turn the waist ease (or hold_heading) on
+    from cap_harness.g1_real import config as g1_config
+
+    text = g1_config._station_path("g1-sim", None).read_text()
+    (tmp_path / "g1-sim.yaml").write_text(text.replace("ease_waist: true", 'ease_waist: "false"'))
+    with pytest.raises(ValueError, match="ease_waist"):
+        load_g1_station_config("g1-sim", config_root=tmp_path)

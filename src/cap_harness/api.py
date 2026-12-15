@@ -369,10 +369,20 @@ class CapApi:
         # Caller-chosen, because a caller that filters candidates itself -- by
         # approach direction, say -- needs more of them than one that takes the
         # first. Five was fine as a fixed ceiling only while nobody filtered.
-        return provider.generate_grasps(
+        grasps = provider.generate_grasps(
             point_cloud,
             scene_point_cloud=scene_point_cloud,
             max_candidates=max_candidates,
+        )
+        # Where these grasps put the object, estimated as localize_object does: a caller
+        # that re-localizes later compares against this, not a second segmentation.
+        try:
+            position = self.estimate_geometry(point_cloud).pose.position
+        except ValueError:
+            return grasps
+        return replace(
+            grasps,
+            diagnostics={**grasps.diagnostics, "object_position": [float(v) for v in position]},
         )
 
     def _resolve_arm(self, arm: str) -> str:

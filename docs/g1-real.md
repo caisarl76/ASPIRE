@@ -332,6 +332,45 @@ about 4 cores, and with a busy browser on the 16-core workstation the sim fell t
 and the robot fell in all 3 recorded trials. Every camera message carries `sim_time` in
 `sim_truth`; check that it advances at about 1.0x real time before trusting a batch.
 
+Pinning the sim to cores with `taskset` does not help on the workstation. Without root it
+confines only the sim, not the other load, which then moved onto the sim's cores: pinned
+to physical cores 4-7, with 8 busy processes kept on the others, the sim fell to 0.55x. A
+GPU server with spare cores does help. `scripts/g1_sim_remote.sh` mirrors the
+workstation's built trees to h100_174 at the same paths and runs the sim, SONIC, the CAP
+server and GraspGenX in one container (`docker/g1-sim.Dockerfile`):
+
+- **Hardware:** GPU 1 and `--cpuset-cpus 80-91,176-187`, twelve physical cores and their
+  sibling threads. This keeps the container on those cores but does not keep other users'
+  processes off them; at a load average of 33 the sim dropped to 0.20-0.79x. GraspGenX is held to four of them (88-91,184-187); planning on all of
+  them slowed the sim to 0.70x. On the i7-11700, CPU n and n+8 are two threads of one core.
+- **Network:** Docker's default network gives SONIC's DDS a private loopback. No port is
+  published: the CAP server binds the container's 127.0.0.1, so MCP (8223) is driven from
+  inside the container, through `scripts/g1_sim_remote.sh run`.
+- **Paths:** the container mounts the server's copy of `$HOME` (plus the GraspGenX data
+  directory), so `GR00T_WBC_ROOT`, `TensorRT_ROOT` and `GRASPGENX_ROOT` must lie under `$HOME`.
+  `sync` leaves local secret files (`.env*`, `.aws`, `.ssh`, `.netrc`, `*.pem`) behind.
+- **First start:** SONIC rebuilds its TensorRT engines for the H100 itself, in a few minutes.
+  MuJoCo renders through NVIDIA's EGL. The H100 has no NVENC, so videos are encoded with
+  libx264.
+
+Measured 2026-11-09 on a standing robot:
+
+| Where | Extra load | Sim speed (x real time) | Falls |
+|---|---|---|---|
+| workstation | none | 0.88-0.92 | 0 |
+| workstation | 4 busy processes | 0.73 | 8 in 20 s |
+| h100_174 container | none | 0.91-0.94 | 0 |
+| h100_174 container | 4 busy processes on its own cores | 0.91-0.93 | 0 |
+
+The smoke checks pass there too (hand 6 mm, SAM3 3.6 cm). The ceiling of about 0.92x is the
+single physics thread, about the same speed on both machines; what keeps SONIC up is that
+the speed holds steady.
+
+`graspgenx_check.py` records each trial's `lowest_pelvis_m` and `slowest_rtf` (the
+slowest second of sim time per wall second, from `sim_time`). It ends a trial at the first
+fall (pelvis below 0.6 m), since the fall reset makes everything after it meaningless. A
+trial whose `slowest_rtf` is under 0.8 is marked `void`.
+
 The sim lives in `scripts/g1_sim/sim_rgbd.py`, which runs the fork's simulator with its
 own Python and leaves the fork unchanged: it swaps the scene at load (case, bottle, and
 `head_camera` moved to the real D435 pose and field of view, so the `g1-sim` profile
@@ -829,10 +868,57 @@ executed (pre-grasp 8 cm back, then in by 4/2/0 cm, the skill's close):
   trial, 2 trials lifted the bottle (4.7 and 5.2 cm; the second tipped it on the
   put-back). 6 of the other 7 involved a fall, which the sim's real-time problem above
   explains. Rerun once the sim keeps up with real time.
-- **SAM3 re-localization:** the separate `localize_object` at Home that serves as the
-  re-localization reference sometimes picks the wrong region (scores 0.01-0.04, boxes on
-  the image edge) while the plan's own mask is good. The reference should come from the
-  plan's segmentation.
+- **SAM3 re-localization:** the separate `localize_object` at Home that served as the
+  re-localization reference sometimes picked the wrong region (scores 0.01-0.04, boxes on
+  the image edge) while the plan's own mask was good. `plan_grasps` now returns
+  `diagnostics.object_position`: where its own mask puts the object, estimated as
+  `localize_object` does. The check uses it as the reference.
+- **On the H100 container** (2026-11-09): 8 of 9 trials lifted the bottle (3.9-6.2 cm) and
+  put it back upright 2.4-3.7 cm from where it stood, with no falls and no void trial. The
+  failure grasped 3.5 cm below the skill's site; the hand closed on the bottle's base and
+  the bottle tipped out on the lift.
+- **The hand and the case:** the third view now draws contact points (the viewer's `c`),
+  and each trial reports `case_touches`, the robot links that touched the case on each move.
+  Interpolating the joints straight from Home to the pre-grasp swings the index finger
+  into the case's near edge (20-65 N). At 65 N MuJoCo reset the whole model: the sim log
+  showed `unstable at DOF 0 (floating_base_joint)`, which explains the silent resets with
+  parked objects in an earlier batch. A low grasp also rests the bottom of the hand on the
+  case top, where friction holds it short of the bottle. The check now:
+  - raises a candidate below the skill's site to the site's height;
+  - goes first to the pre-grasp height pulled back toward the body (12 cm, else 8 or 4 cm,
+    whichever the IK reaches), then in level. Above the pre-grasp is out of reach with the
+    grasp's orientation (4-7 cm short at 8 cm up).
+
+  In the next 9 trials all 9 lifted the bottle (3.2-6.7 cm) and put it back upright 1.4-5.2 cm
+  from where it stood, and no trial touched the case on the reach to the pre-grasp. Three were
+  void: the shared server slowed the sim to 0.20-0.79x. Contacts left:
+  - **Leaving Home, every trial (11-24 N):** at Home the right hand hangs at the case's near
+    corner (near face 0.30 m ahead, top at torso height), so the index and middle fingers
+    press on it and scrape it as the hand rises.
+  - **Moving in, 2 trials (2.5 and 7.3 N):** the middle finger brushed the case top.
+
+  **Leaving Home (11-10):** in the full-body model with the case added, the right hand at
+  Home is 0.8 cm inside the case, so it touches before any move. Two more moves now come
+  before the hover:
+  1. The hand clears the corner: back 3 cm, out 4 cm and up 8 cm in Home's orientation, with
+     two smaller offsets as fallbacks.
+  2. It rises beside the case to the pre-grasp height in the grasp's orientation. The turn
+     from hanging to level therefore happens beside the case, not across its corner.
+
+  Backing straight off is refused by the leg guard: the thumb comes within 2.8 cm of the hip.
+  Moving out sideways alone is refused too in some stances. The rise was added because,
+  without it, the hover move scraped the corner even after the clearance (10-28 N).
+  Offline, none of the clearance offsets brings the arm nearer the legs than Home, even with
+  the knees bent. In 6 trials:
+  - the clearance was accepted in all 6, and all 6 lifted the bottle and put it back
+    upright, with none void;
+  - leaving Home still touched at 6-10 N (the fingers leaving the overlap), against 11-24 N
+    before;
+  - the rise, hover and pre-grasp touched nothing, except the left index finger at 1.5 N
+    once (SONIC's torso turn);
+  - trial 6 touched on the grasp and put-back (wrist 8.9 N).
+
+  A touch-free start needs a Home or a case layout that do not overlap.
 
 Other open-source grasp generators, for dexterous and humanoid hands:
 
