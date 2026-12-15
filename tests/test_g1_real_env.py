@@ -40,6 +40,112 @@ def test_step_clamp_stretches_a_jump(env):
     assert len(env.body.commands) >= 16
 
 
+@pytest.mark.parametrize(
+    ("resuming", "start_interp_s"),
+    # go_home's retreat prepends the chain with a 0.2 s start interpolation; the waist
+    # must still ease over the whole stream, not over that first segment
+    [(False, 0.0), (True, 0.0), (False, 0.2)],
+)
+def test_eased_waist_leaves_a_seeded_bend_without_a_jump(resuming, start_interp_s):
+    from dataclasses import replace
+
+    cfg = load_g1_station_config("g1-lab")
+    cfg = replace(cfg, controller=replace(cfg.controller, ease_waist=True))
+    seeded = codec.upper_body_from_arms(
+        np.array([0.0, 0.0, 0.3]), cfg.arms["left"].home_joints, cfg.arms["right"].home_joints
+    )
+    e = G1Env(cfg, FakeBodyClient(tau_s=0.01, initial_q17=seeded), camera=SyntheticCamera())
+    e.engage()
+    try:
+        e._resume_from_measured = resuming  # after an outage the ramp starts at the measurement
+        left, right = cfg.arms["left"].home_joints, np.asarray(cfg.arms["right"].home_joints)
+        e.execute_action_batch(  # an arm move: it carries the waist to its target
+            YamActionBatch.joint_abs([0.0, 1.0], [left, left], [right, right + 0.1], source="test"),
+            start_interp_s=start_interp_s,
+            settle_s=0.0,
+        )
+        pitch = np.array([c[0][2] for c in e.body.commands])
+        steps = np.diff(pitch)
+        assert np.abs(steps[:3]).max() < 0.002  # eases in: no first-tick jump at the clamp
+        # cosine over the 1-1.2 s stream peaks at pi/2 * 0.3 / 50 = 0.0094 per tick
+        assert np.abs(steps).max() < 0.012
+        assert np.all(steps <= 1e-12)  # straightens monotonically
+        assert pitch[-1] == pytest.approx(cfg.waist_targets[2])
+    finally:
+        e.close()
+
+
+def test_eased_waist_slows_a_move_too_short_for_the_waist():
+    from dataclasses import replace
+
+    cfg = load_g1_station_config("g1-lab")
+    cfg = replace(
+        cfg, controller=replace(cfg.controller, ease_waist=True, max_waist_step_rad=0.004)
+    )
+    seeded = codec.upper_body_from_arms(  # 0.5 rad needs 1.1*pi*0.5/(2*0.2) = 4.3 s
+        np.array([0.0, 0.0, 0.5]), cfg.arms["left"].home_joints, cfg.arms["right"].home_joints
+    )
+    e = G1Env(cfg, FakeBodyClient(tau_s=0.01, initial_q17=seeded), camera=SyntheticCamera())
+    e.engage()
+    try:
+        left, right = cfg.arms["left"].home_joints, np.asarray(cfg.arms["right"].home_joints)
+        result = e.execute_action_batch(
+            YamActionBatch.joint_abs([0.0, 1.0], [left, left], [right, right + 0.1], source="test"),
+            settle_s=0.0,
+        )
+        assert result["stream_s"] == pytest.approx(4.32, abs=0.01)  # the stretch is reported
+        steps = np.abs(np.diff([c[0][2] for c in e.body.commands]))
+        # eased, not dragged: the stream follows the wall clock, so a late tick under load
+        # may reach the clamp once; a dragged waist sits at it for the whole move
+        assert steps.max() <= 0.004 + 1e-9 and np.mean(steps > 0.004 - 1e-9) < 0.05
+        assert e.body.commands[-1][0][2] == pytest.approx(0.0)
+    finally:
+        e.close()
+
+
+@pytest.mark.parametrize("times", [[0.0], [0.0, 1.0]])
+def test_eased_waist_straightens_on_a_move_given_as_its_target_alone(times):
+    # One row, or the target repeated, has no motion along the batch, but the arm still
+    # moves from where it is: the waist must come along, not stay bent.
+    from dataclasses import replace
+
+    cfg = load_g1_station_config("g1-lab")
+    cfg = replace(cfg, controller=replace(cfg.controller, ease_waist=True))
+    seeded = codec.upper_body_from_arms(
+        np.array([0.0, 0.0, 0.3]), cfg.arms["left"].home_joints, cfg.arms["right"].home_joints
+    )
+    e = G1Env(cfg, FakeBodyClient(tau_s=0.01, initial_q17=seeded), camera=SyntheticCamera())
+    e.engage()
+    try:
+        left = [cfg.arms["left"].home_joints] * len(times)
+        right = [np.asarray(cfg.arms["right"].home_joints) + 0.3] * len(times)
+        e.execute_action_batch(
+            YamActionBatch.joint_abs(times, left, right, source="test"), settle_s=0.0
+        )
+        assert e.body.commands[-1][0][2] == pytest.approx(cfg.waist_targets[2])
+    finally:
+        e.close()
+
+
+def test_eased_waist_holds_through_a_gripper_move():
+    # Home opens both grippers first: a 0.05 s hand batch must not drag a seeded
+    # waist to its target at the step clamp; the arm move after it eases it.
+    from dataclasses import replace
+
+    cfg = load_g1_station_config("g1-lab")
+    cfg = replace(cfg, controller=replace(cfg.controller, ease_waist=True))
+    seeded = codec.upper_body_from_arms(
+        np.array([0.0, 0.0, 0.3]), cfg.arms["left"].home_joints, cfg.arms["right"].home_joints
+    )
+    e = G1Env(cfg, FakeBodyClient(tau_s=0.01, initial_q17=seeded), camera=SyntheticCamera())
+    e.engage()
+    try:
+        assert e.set_gripper("right", 0.0)["success"]
+        assert {round(c[0][2], 9) for c in e.body.commands} == {0.3}
+    finally:
+        e.close()
+
+
 def test_keep_alive_resends_last_target_between_batches(env):
     n = len(env.body.commands)
     time.sleep(0.25)

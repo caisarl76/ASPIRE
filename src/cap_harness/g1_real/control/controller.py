@@ -30,6 +30,7 @@ _Q17 = slice(0, UPPER_BODY_DOF)
 _LEFT_HAND = slice(UPPER_BODY_DOF, UPPER_BODY_DOF + HAND_DOF)
 _RIGHT_HAND = slice(UPPER_BODY_DOF + HAND_DOF, UPPER_BODY_DOF + 2 * HAND_DOF)
 _ARMS = slice(3, UPPER_BODY_DOF)  # SONIC-17 minus the three waist joints
+_WAIST = slice(0, 3)
 # Settle-until-still: two consecutive 0.25 s windows whose means differ by less
 # than 0.01 rad on every arm joint (about 3-4 mm at the hand).
 _STILL_WINDOW_S = 0.25
@@ -103,7 +104,7 @@ def execute_upper_body_trajectory(
     # Per-column step limits over one (31,) row; the env clamps with the same values.
     max_step = np.concatenate(
         [
-            np.full(UPPER_BODY_DOF, float(env.config.controller.max_joint_step_rad)),
+            env.config.controller.upper_body_step_rad(),
             np.full(HAND_DOF, float(hands["left"].max_step_rad)),
             np.full(HAND_DOF, float(hands["right"].max_step_rad)),
         ]
@@ -116,9 +117,42 @@ def execute_upper_body_trajectory(
     # where the robot is commanded to be, so the first tick never steps back
     # toward a lagging measurement.
     interp_s = max(0.0, float(start_interp_s))
+    ease_waist = bool(env.config.controller.ease_waist)
+    resuming = getattr(env, "_resume_from_measured", False)
     if interp_s > 1e-9:
         ts = np.concatenate([[0.0], ts + interp_s])
-        rows = np.vstack([emitted(), rows])
+        start = emitted()
+        if ease_waist:  # the waist eases over the whole stream below, not this first segment
+            start[_WAIST] = rows[0][_WAIST]
+        rows = np.vstack([start, rows])
+    waist_offset = np.zeros(3)
+    if ease_waist:
+        # The waist is not always at its target: engage seeds it from the hanging robot
+        # (pitch up to 0.37 rad) and an outage re-seeds it from the measurement. A batch
+        # that holds the arms (a gripper or hand move, 0.05 s) holds the waist there
+        # too; Home's first gripper open otherwise dragged it at the step clamp. A batch
+        # that moves the arms eases the waist to its target over the whole stream
+        # (below), not over a first-tick jump or go_home's 0.2 s first segment. The
+        # step clamp still bounds a stream too short for the distance.
+        chain = emitted()
+        # ponytail: on resume the env re-seeds from its own, later read; a feedback sample
+        # between the two reads leaves the batch on this older one (first tick steps toward
+        # it, up to the step limit). Sim only (ease_waist); exact fix: _send_tick hands back
+        # the seed it used (env.py, aspire-e6's).
+        seed = env.measured_command()[0][_WAIST] if resuming else chain[_WAIST]
+        # Held: no arm column moves from the chain to the first row nor along the batch (a
+        # single row, or a repeated one, away from the chain is a move).
+        if float(np.ptp(np.vstack([chain[_ARMS], rows[:, _ARMS]]), axis=0).max()) < 1e-9:
+            rows[:, _WAIST] = seed
+        else:
+            waist_offset = seed - rows[0][_WAIST]
+            # The fading offset peaks at pi*|d|/(2T): slow the whole stream when that
+            # outruns the waist's step limit (a 0.53 rad seed over a 1.6 s Home ran
+            # at the clamp), with 10% margin for the tick discretisation.
+            rate = float(max_step[_WAIST].min()) * hz
+            need = 1.1 * math.pi * float(np.abs(waist_offset).max()) / (2.0 * rate)
+            if 1e-9 < ts[-1] < need:
+                ts = ts * (need / ts[-1])
     stream_s = float(ts[-1])
     final = rows[-1]
 
@@ -126,14 +160,15 @@ def execute_upper_body_trajectory(
     # measurement, so the first tick would otherwise walk the command back by
     # that bias before moving. The arm columns start at the chain instead and
     # the offset fades out over the stream, so the final waypoint is unchanged.
-    # (Waist is held, hands carry their own targets, and an uncommanded arm's
-    # rows already equal the chain, so those columns get a zero offset.)
+    # (Hands carry their own targets and an uncommanded arm's rows already equal
+    # the chain, so those columns get a zero offset; the waist is below.)
     start_offset = np.zeros(rows.shape[1])
-    if not getattr(env, "_resume_from_measured", False):
+    if not resuming:
         # After a feedback outage the first publish re-seeds the chain from the
         # measurement (SONIC idled the arms meanwhile), so there is no bias to
         # carry and the pre-outage chain must not be re-sent.
         start_offset[_ARMS] = (emitted() - rows[0])[_ARMS]
+    start_offset[_WAIST] = waist_offset
 
     def tick(row: np.ndarray) -> dict[str, Any] | None:
         return env._send_tick(row[_Q17], row[_LEFT_HAND], row[_RIGHT_HAND], hz=hz)
@@ -206,6 +241,7 @@ def execute_upper_body_trajectory(
         "reason": "ok",
         "waypoints": int(np.count_nonzero(keep)),
         "duration_s": round(duration_s, 4),
+        "stream_s": round(stream_s, 4),  # as streamed: start interpolation and any waist stretch
         "command_hz": hz,
         "command_count": int(command_count),
         "catch_up_ticks": int(catch_up_ticks),
