@@ -66,8 +66,8 @@ controller:
   # over ~1.9 s of the first Home, not 0.2 s (that snap is a suspected cause of the 11-12
   # stumble; no state trace ties it to the fall)
   max_waist_step_rad: 0.004
-  # and each trajectory eases the waist to its target like the arms; the step above
-  # stays as the guard for short and zero-length moves
+  # and each trajectory, a single target too, eases the waist to its target like the arms,
+  # slowed to stay within the step above
   ease_waist: true
   final_joint_tolerance_rad: 0.03
   # SONIC reaches a steady fraction of a commanded end-effector move (sim2sim:

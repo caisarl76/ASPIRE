@@ -110,7 +110,9 @@ def test_eased_waist_straightens_on_a_move_given_as_its_target_alone(times):
     from dataclasses import replace
 
     cfg = load_g1_station_config("g1-lab")
-    cfg = replace(cfg, controller=replace(cfg.controller, ease_waist=True))
+    cfg = replace(
+        cfg, controller=replace(cfg.controller, ease_waist=True, max_waist_step_rad=0.004)
+    )
     seeded = codec.upper_body_from_arms(
         np.array([0.0, 0.0, 0.3]), cfg.arms["left"].home_joints, cfg.arms["right"].home_joints
     )
@@ -122,7 +124,10 @@ def test_eased_waist_straightens_on_a_move_given_as_its_target_alone(times):
         e.execute_action_batch(
             YamActionBatch.joint_abs(times, left, right, source="test"), settle_s=0.0
         )
-        assert e.body.commands[-1][0][2] == pytest.approx(cfg.waist_targets[2])
+        q = np.array([c[0] for c in e.body.commands])
+        assert q[-1, 2] == pytest.approx(cfg.waist_targets[2])
+        # eased within the waist's own step by the plan, not the env's 0.03 joint clamp
+        assert np.max(np.abs(np.diff(q[:, 2]))) <= 0.004 + 1e-9
     finally:
         e.close()
 

@@ -101,7 +101,8 @@ def execute_upper_body_trajectory(
     hz = max(1.0, float(command_hz))
     dt = 1.0 / hz
     hands = env.config.hands
-    # Per-column step limits over one (31,) row; the env clamps with the same values.
+    # Per-column step limits over one (31,) row. The env clamps every joint at
+    # max_joint_step_rad, so the waist's own, smaller step is kept here, by the plan.
     max_step = np.concatenate(
         [
             env.config.controller.upper_body_step_rad(),
@@ -151,7 +152,9 @@ def execute_upper_body_trajectory(
             # at the clamp), with 10% margin for the tick discretisation.
             rate = float(max_step[_WAIST].min()) * hz
             need = 1.1 * math.pi * float(np.abs(waist_offset).max()) / (2.0 * rate)
-            if 1e-9 < ts[-1] < need:
+            if ts[-1] <= 1e-9 < need:  # a target alone: give the offset a stream to fade over
+                ts, rows = np.array([0.0, need]), np.vstack([rows[-1], rows[-1]])
+            elif ts[-1] < need:
                 ts = ts * (need / ts[-1])
     stream_s = float(ts[-1])
     final = rows[-1]
