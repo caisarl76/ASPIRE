@@ -926,13 +926,16 @@ def test_plan_grasps_projects_mask_onto_the_frame_it_was_segmented_from() -> Non
 
     def project(mask: object, **kwargs: object) -> PointCloud:
         seen.append(kwargs["observation"])
-        return PointCloud(points=np.zeros((4, 3)), frame="base")
+        return PointCloud(points=np.array([[0.0, 0, 0], [0.2, 0, 0], [0.1, 0.1, 0], [0.1, -0.1, 0], [0.1, 0, 0.1], [0.1, 0, -0.1]]), frame="base")
 
     api._segment_text = segment  # type: ignore[method-assign]
     api._project_mask = project  # type: ignore[method-assign]
 
-    assert api.plan_grasps("cube").ok
+    grasps = api.plan_grasps("cube")
+    assert grasps.ok
     assert len(seen) == 3 and all(observation is seen[0] for observation in seen)
+    # where the plan's own mask put the object, for a caller that re-localizes later
+    np.testing.assert_allclose(grasps.diagnostics["object_position"], [0.1, 0.0, 0.0], atol=1e-6)
 
 
 def test_move_to_joints_reissues_target_until_observed_state_converges() -> None:

@@ -19,11 +19,13 @@ The head camera is moved to the real D435 mounting and field of view (the transf
 from the g1-lab station profile), so the g1-sim profile shares the real camera transform.
 Frames go out on tcp://*:<port> in the composed-camera schema ASPIRE's G1 camera client
 reads: ``ego_view`` RGB, ``ego_view_depth`` uint16 millimetres, ``intrinsics``, plus an
-image-only ``third_view`` from a fixed camera ahead and to the right of the robot. Each
+image-only ``third_view`` from a fixed camera ahead and to the right of the robot, with contact
+points drawn (the viewer's 'c'). Each
 message also carries ``sim_truth`` for checking runs; ASPIRE ignores it: object positions
 in the torso frame, and per object the robot links that touched it since the previous
 message as ``[peak normal force, x, y, z]`` with the contact point in the link's frame
-(contacts are collected on every physics step), and ``sim_time``. Frames are rendered in
+(contacts are collected on every physics step), ``sim_time``, and ``unstable``, how often
+MuJoCo has reset the model on a bad position, velocity or acceleration. Frames are rendered in
 their own thread from a snapshot, so rendering never holds physics back from real time.
 """
 
@@ -61,6 +63,9 @@ BOTTLE_XY = (0.36, -0.06)
 # The model (and so mj_resetData) keeps the case and the bottle this far behind the robot:
 # they appear only when placed, after SONIC's startup, so a swinging arm cannot hit them.
 PARK_DX = -20.0
+# MuJoCo resets the whole model by itself, without a word, when a position, velocity or
+# acceleration turns bad; the warning that fired and its index survive the reset.
+UNSTABLE = (mujoco.mjtWarning.mjWARN_BADQPOS, mujoco.mjtWarning.mjWARN_BADQVEL, mujoco.mjtWarning.mjWARN_BADQACC)
 # A fixed third-person camera ahead and to the right, aimed at the bottle area
 # (published as image-only `third_view`): eye and target, torso frame.
 THIRD_EYE, THIRD_TARGET, THIRD_FOVY = (0.95, -0.75, 0.40), (0.40, -0.08, 0.02), 60.0
@@ -185,10 +190,15 @@ def _add_objects(spec: mujoco.MjSpec) -> None:
 
 
 class ContactLog:
-    """Robot links touching each object, collected on every physics step."""
+    """Robot links touching each object, collected on every physics step.
+
+    The robot's own legs and pelvis count as one more object, ``robot_legs``, touched
+    only by forearms and hands: a hand caught on a thigh pushes the stance like an object.
+    """
 
     def __init__(self) -> None:
         self._objects: dict[int, str] | None = None
+        self._arms: set[int] = set()
         self._force = np.zeros(6)
         self.touches: dict[str, dict[str, float]] = {}
 
@@ -201,15 +211,36 @@ class ContactLog:
                 for g in range(model.ngeom)
                 if model.geom_bodyid[g] == b
             }
+
+            def under(*roots: str) -> set[int]:
+                ids = {i for r in roots if (i := mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, r)) >= 0}
+                for b in range(model.nbody):  # parents precede children in MuJoCo's body order
+                    if model.body_parentid[b] in ids:
+                        ids.add(b)
+                return ids
+
+            legs = under("left_hip_pitch_link", "right_hip_pitch_link")
+            legs.add(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "pelvis"))
+            self._objects.update({g: "robot_legs" for g in range(model.ngeom) if model.geom_bodyid[g] in legs})
+            self._arms = under("left_elbow_link", "right_elbow_link")
         for i in range(data.ncon):
             contact = data.contact[i]
             pair = (contact.geom1, contact.geom2)
             hit = [self._objects.get(g) for g in pair]
-            if hit[0] is None and hit[1] is None:
+            real = [h not in (None, "robot_legs") for h in hit]
+            if real[0] or real[1]:  # a leg on the case counts for the case
+                k = 0 if real[0] else 1
+                if real[1 - k]:  # the other object
+                    continue
+            elif "robot_legs" in hit:
+                k = hit.index("robot_legs")
+                if model.geom_bodyid[pair[1 - k]] not in self._arms:
+                    continue
+            else:
                 continue
-            obj, other = (hit[0], pair[1]) if hit[0] is not None else (hit[1], pair[0])
+            obj, other = hit[k], pair[1 - k]
             body = model.geom_bodyid[other]
-            if body == 0 or other in self._objects:  # floor / the other object
+            if body == 0:  # floor
                 continue
             mujoco.mj_contactForce(model, data, i, self._force)
             link = model.body(body).name
@@ -242,6 +273,7 @@ class RgbdPublisher:
     def __init__(self, port: int, contacts: ContactLog, layout_file: Path | None) -> None:
         self._contacts = contacts
         self._layout_file = layout_file
+        self._unstable = 0
         self._sock = zmq.Context.instance().socket(zmq.PUB)
         self._sock.setsockopt(zmq.SNDHWM, 3)
         self._sock.bind(f"tcp://*:{port}")
@@ -263,6 +295,23 @@ class RgbdPublisher:
     robot_reset_requested = False
     band_on = staticmethod(lambda: None)  # set once the simulator exists
 
+    def note_resets(self, model: mujoco.MjModel, data: mujoco.MjData) -> None:
+        """After every physics step: a reset between two published frames is still counted."""
+        # The reset clears every counter and sets the one that fired to 1, so a second reset
+        # reads 1 again: count the counters found set and clear them once read.
+        if fired := [w for w in UNSTABLE if data.warning[w].number]:
+            info = int(data.warning[fired[0]].lastinfo)
+            if fired[0] == mujoco.mjtWarning.mjWARN_BADQPOS:  # a qpos address, not a DOF
+                jnt = int(np.searchsorted(model.jnt_qposadr, info, side="right")) - 1
+            else:
+                jnt = int(model.dof_jntid[info])
+            joint = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jnt)
+            print(f"[g1-sim] MuJoCo reset the model: {mujoco.mjtWarning(fired[0]).name} at index "
+                  f"{info} ({joint}), sim time {data.time:.2f} s", flush=True)
+            self._unstable += 1
+            for w in fired:
+                data.warning[w].number = 0
+
     def publish(self, model: mujoco.MjModel, data: mujoco.MjData) -> None:
         if self.robot_reset_requested:  # the viewer's backspace, in the simulation thread
             self.robot_reset_requested = False
@@ -279,6 +328,7 @@ class RgbdPublisher:
             _place_objects(model, data, bottle_xy)
         truth = {
             **_truth(model, data),
+            "unstable": self._unstable,
             "contacts": self._contacts.drain(),
             "band": self.band_on(),
             "sim_time": round(float(data.time), 4),
@@ -302,11 +352,18 @@ class RgbdPublisher:
                     None,
                 )
             mujoco.mj_kinematics(model, data)
+            mujoco.mj_collision(model, data)  # the contacts the third view draws
             mujoco.mj_camlight(model, data)
             self._render(model, data, truth, stamp)
 
     def _render(self, model: mujoco.MjModel, data: mujoco.MjData, truth: dict, stamp: float) -> None:
         if self._rgb is None:  # GL contexts belong to the rendering thread
+            # The third view shows contact points, the viewer's 'c', about 2 cm across so a hand
+            # resting on the case shows at video size; the head camera stays clean for SAM3.
+            model.vis.scale.contactwidth = 0.02 / model.stat.meansize
+            model.vis.scale.contactheight = 0.005 / model.stat.meansize
+            self._contacts_shown = mujoco.MjvOption()
+            self._contacts_shown.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT] = True
             self._rgb = mujoco.Renderer(model, HEIGHT, WIDTH)
             self._depth = mujoco.Renderer(model, HEIGHT, WIDTH)
             self._depth.enable_depth_rendering()
@@ -316,7 +373,7 @@ class RgbdPublisher:
         depth = self._depth.render()
         third = None
         if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, "aspire_third_view") >= 0:
-            self._rgb.update_scene(data, camera="aspire_third_view")
+            self._rgb.update_scene(data, camera="aspire_third_view", scene_option=self._contacts_shown)
             third = self._rgb.render()
         depth_mm = np.where(depth < MAX_DEPTH_M, np.round(depth * 1000.0), 0).astype(np.uint16)
         message = {
@@ -453,8 +510,9 @@ def main() -> None:
     step = base_sim.DefaultEnv.sim_step
 
     def sim_step(env: object) -> None:
-        step(env)
+        step(env)  # one mj_step
         contacts.collect(env.mj_model, env.mj_data)
+        publisher.note_resets(env.mj_model, env.mj_data)
 
     base_sim.DefaultEnv.sim_step = sim_step
     publisher = RgbdPublisher(args.port, contacts, args.layout_file)

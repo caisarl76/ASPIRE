@@ -61,7 +61,7 @@ up() {
   # A previous run's "Init Done" would satisfy the readiness wait before the new deploy
   # has even truncated its log.
   rm -f "$RUN_DIR"/{sim,deploy,cap}.log "$RUN_DIR/sim.pid"
-  tmux new-session -d -s "$SIM" "cd '$WBC_ROOT' && MUJOCO_GL=egl PYTHONPATH= exec $CLEAN_ENV .venv_sim/bin/python \
+  tmux new-session -d -s "$SIM" "cd '$WBC_ROOT' && MUJOCO_GL=egl PYTHONPATH= exec $CLEAN_ENV .venv_sim/bin/python -u \
 '$ASPIRE_ROOT/scripts/g1_sim/sim_rgbd.py' --port $CAMERA_PORT --pid-file '$RUN_DIR/sim.pid' \
 --layout-file '$RUN_DIR/layout.json' --yaw-deg ${G1_SIM_YAW_DEG:-0} > '$RUN_DIR/sim.log' 2>&1"
   wait_for 60 "the sim camera on $CAMERA_PORT" port_bound "$CAMERA_PORT"

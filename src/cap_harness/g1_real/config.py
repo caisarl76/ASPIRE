@@ -15,7 +15,7 @@ from types import MappingProxyType
 import numpy as np
 import yaml
 
-from cap_harness.g1_real.codec import ARM_DOF, HAND_DOF
+from cap_harness.g1_real.codec import ARM_DOF, HAND_DOF, upper_body_from_arms
 from cap_harness.yam_real.config import (
     _homogeneous,
     _port,
@@ -74,6 +74,19 @@ class G1ControllerConfig:
     settle_until_still_max_s: float = 0.0  # extend a batch's settle until the arms stop
     leg_clearance_m: float = 0.0  # refuse arm trajectories closer than this to the legs; 0 off
     home_tolerance_rad: float = 0.03  # go_home's home_verified bound on every arm joint
+    # The waist's own per-tick step; None steps it like the arms. Engage seeds the waist
+    # from the hanging robot (pitch up to 0.37 rad), and at the arms' 0.03 rad/tick the
+    # first Home straightened the torso in 0.2 s (a suspected cause of a sim stumble).
+    max_waist_step_rad: float | None = None
+    # Ease the waist from its commanded (or re-seeded) value to waist_targets over each
+    # trajectory, as the arms are; off holds it at waist_targets from the first row.
+    ease_waist: bool = False
+
+    def upper_body_step_rad(self) -> np.ndarray:
+        """The per-tick step limit of each of SONIC's 17 upper-body joints."""
+        arm = np.full(ARM_DOF, float(self.max_joint_step_rad))
+        waist = float(self.max_waist_step_rad or self.max_joint_step_rad)
+        return upper_body_from_arms(np.full(3, waist), arm, arm)
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +167,13 @@ def _names(raw: object, count: int, name: str) -> tuple[str, ...]:
     return names
 
 
+def _flag(value: object, name: str) -> bool:
+    # bool("false") is True: a quoted YAML value would silently turn the flag on.
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be true or false, got {value!r}")
+    return value
+
+
 def load_g1_station_config(
     station: str,
     *,
@@ -230,7 +250,7 @@ def load_g1_station_config(
         height=float(raw_sonic["height"]),
         feedback_stale_s=_positive(raw_sonic["feedback_stale_s"], "sonic.feedback_stale_s"),
         engage_hold_s=_positive(raw_sonic["engage_hold_s"], "sonic.engage_hold_s"),
-        hold_heading=bool(raw_sonic.get("hold_heading", False)),
+        hold_heading=_flag(raw_sonic.get("hold_heading", False), "sonic.hold_heading"),
     )
 
     raw_controller = data["controller"]
@@ -251,6 +271,12 @@ def load_g1_station_config(
         settle_until_still_max_s=float(raw_controller.get("settle_until_still_max_s", 0.0)),
         home_tolerance_rad=float(raw_controller.get("home_tolerance_rad", 0.03)),
         leg_clearance_m=float(raw_controller.get("leg_clearance_m", 0.0)),
+        max_waist_step_rad=(
+            None
+            if raw_controller.get("max_waist_step_rad") is None
+            else _positive(raw_controller["max_waist_step_rad"], "max waist step")
+        ),
+        ease_waist=_flag(raw_controller.get("ease_waist", False), "controller.ease_waist"),
     )
     if controller.trajectory_start_interp_s < 0.0:
         raise ValueError("controller.trajectory_start_interp_s must be >= 0")

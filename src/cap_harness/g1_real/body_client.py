@@ -93,6 +93,10 @@ def _observation(
 _START_AFTER_BIND_S = 1.0
 # hold_heading follows the robot instead of commanding a turn back larger than this
 _HOLD_HEADING_MAX_RAD = 0.5
+# ...but only while upright: mid-stumble (or on a landing impact) the IMU yaw swings by
+# 0.5 rad within 0.1 s, and following it sent SONIC a new facing, hence a replan, on
+# nearly every tick (34 in 9j trial 3's fall). Standing tilt is 2-5 deg.
+_HOLD_HEADING_RELATCH_MAX_TILT_RAD = math.radians(10.0)
 
 
 class SonicZmqBodyClient:
@@ -201,12 +205,13 @@ class SonicZmqBodyClient:
         The held heading is the IMU yaw latched at the first known heading after
         ``start``, sent relative to the planner's current reference: a deploy resets
         that reference on a start (twice), and a heading held in the old frame
-        commanded a 30-45 deg turn in a sim rehearsal. It is dropped whenever the
-        heading is unknown.
+        commanded a 30-45 deg turn in a sim rehearsal. Being an IMU yaw, the latch
+        survives a reference reset or a moment without one (the planner's zero is
+        sent meanwhile); only ``start`` clears it. Dropping it there let the next
+        sample latch the heading of a robot still tilted mid-stumble.
         """
         reference = None if msg is None else self._reference_yaw(msg)
         if reference is None:
-            self._held_yaw = None
             return 0.0
         imu = heading_yaw_from_quat_wxyz(np.asarray(msg["base_quat"]).reshape(-1))
 
@@ -216,6 +221,9 @@ class SonicZmqBodyClient:
         if not self._config.hold_heading:
             return wrap(imu - reference)
         if self._held_yaw is not None and abs(wrap(imu - self._held_yaw)) > _HOLD_HEADING_MAX_RAD:
+            w, x, y, z = np.asarray(msg["base_quat"], dtype=np.float64).reshape(-1)[:4]
+            if math.acos(max(-1.0, min(1.0, 1.0 - 2.0 * (x * x + y * y)))) > _HOLD_HEADING_RELATCH_MAX_TILT_RAD:
+                return wrap(self._held_yaw - reference)  # tilted: keep the facing, don't chase
             _log.warning(
                 "heading %.2f rad from the held one; holding the current", imu - self._held_yaw
             )
