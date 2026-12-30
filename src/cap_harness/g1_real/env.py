@@ -229,7 +229,7 @@ class G1Env:
             q = step_toward(
                 prev_q,
                 np.asarray(q17, dtype=np.float64).reshape(UPPER_BODY_DOF),
-                float(self.config.controller.max_joint_step_rad),
+                self.config.controller.upper_body_step_rad(),
             )
             lh = step_toward(
                 prev_lh,

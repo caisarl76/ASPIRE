@@ -40,6 +40,31 @@ def test_step_clamp_stretches_a_jump(env):
     assert len(env.body.commands) >= 16
 
 
+def test_waist_seeded_bent_straightens_at_its_own_step():
+    from dataclasses import replace
+
+    cfg = load_g1_station_config("g1-lab")
+    cfg = replace(cfg, controller=replace(cfg.controller, max_waist_step_rad=0.004))
+    # engage seeds the waist from the hanging robot, pitched 0.3 rad
+    seeded = codec.upper_body_from_arms(
+        np.array([0.0, 0.0, 0.3]), cfg.arms["left"].home_joints, cfg.arms["right"].home_joints
+    )
+    e = G1Env(cfg, FakeBodyClient(tau_s=0.01, initial_q17=seeded), camera=SyntheticCamera())
+    e.engage()
+    try:
+        right = np.asarray(cfg.arms["right"].home_joints, dtype=np.float64) + 0.3
+        e.execute_action_batch(
+            YamActionBatch.joint_abs([0.0], [cfg.arms["left"].home_joints], [right], source="test"),
+            settle_s=0.0,
+        )
+        q = np.array([c[0] for c in e.body.commands])
+        assert np.max(np.abs(np.diff(q[:, 2]))) <= 0.004 + 1e-9  # waist pitch
+        assert np.max(np.abs(np.diff(q[:, 4]))) == pytest.approx(0.03)  # right shoulder pitch
+        assert q[-1, 2] == pytest.approx(cfg.waist_targets[2])  # the batch waits for the waist
+    finally:
+        e.close()
+
+
 @pytest.mark.parametrize(
     ("resuming", "start_interp_s"),
     # go_home's retreat prepends the chain with a 0.2 s start interpolation; the waist
