@@ -133,19 +133,29 @@ class SimTruth:
         """
         with self._lock:
             rows = [row for row in self._clock if row[0] >= since]
-        rates, j = [], 0
-        for t, s, _ in rows:
-            # the window starts at the newest sample at least 1 s old, so sparse samples
-            # widen it instead of leaving none full
-            while j + 1 < len(rows) and rows[j + 1][0] <= t - 1.0:
-                j += 1
-            if t - rows[j][0] >= 1.0:
-                rates.append((s - rows[j][1]) / (t - rows[j][0]))
+        # A MuJoCo reset sets sim time back to 0: rates are taken within each run of
+        # rising sim time, never across a reset, and the resets are counted.
+        runs: list[list] = [[]]
+        for row in rows:
+            if runs[-1] and row[1] < runs[-1][-1][1]:
+                runs.append([])
+            runs[-1].append(row)
+        rates = []
+        for run in runs:
+            j = 0
+            for t, s, _ in run:
+                # the window starts at the newest sample at least 1 s old, so sparse samples
+                # widen it instead of leaving none full
+                while j + 1 < len(run) and run[j + 1][0] <= t - 1.0:
+                    j += 1
+                if t - run[j][0] >= 1.0:
+                    rates.append((s - run[j][1]) / (t - run[j][0]))
         stamps = [since, *(t for t, _, _ in rows), time.monotonic()]
         return {
             "lowest_pelvis_m": min((z for _, _, z in rows), default=float("nan")),
             "slowest_rtf": min(rates, default=float("nan")),
             "max_gap_s": max(b - a for a, b in zip(stamps, stamps[1:])),
+            "sim_resets": len(runs) - 1,
         }
 
     def close(self) -> None:

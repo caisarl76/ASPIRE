@@ -38,6 +38,16 @@ def test_health_reports_a_stream_that_stopped() -> None:
     assert truth.health(since=now - 6.0)["max_gap_s"] == pytest.approx(5.0, abs=0.1)
 
 
+def test_a_mujoco_reset_is_counted_not_read_as_a_slow_sim() -> None:
+    truth = experiments.SimTruth(1)
+    truth.close()
+    # real time for 2 s, sim time back to 0 at 2 s (a reset), then real time again
+    truth._clock = [(t / 10, (t if t < 20 else t - 20) / 10, 0.78) for t in range(41)]
+    health = truth.health(since=0.0)
+    assert health["sim_resets"] == 1
+    assert health["slowest_rtf"] == pytest.approx(1.0)
+
+
 def test_a_move_off_in_orientation_is_not_reached() -> None:
     import graspgenx_check
 

@@ -348,7 +348,8 @@ server and GraspGenX in one container (`docker/g1-sim.Dockerfile`):
   inside the container, through `scripts/g1_sim_remote.sh run`.
 - **Paths:** the container mounts the server's copy of `$HOME` (plus the GraspGenX data
   directory), so `GR00T_WBC_ROOT`, `TensorRT_ROOT` and `GRASPGENX_ROOT` must lie under `$HOME`.
-  `sync` leaves local secret files (`.env*`, `.aws`, `.ssh`, `.netrc`, `*.pem`) behind.
+  `sync` leaves local secret files (`.env*`, `.aws`, `.ssh`, `.netrc`, `*.pem`, `*.key`, SSH keys,
+  `.git-credentials`, `.claude/`) behind, and keeps the server copy private to its account (mode 700).
 - **First start:** SONIC rebuilds its TensorRT engines for the H100 itself, in a few minutes.
   MuJoCo renders through NVIDIA's EGL. The H100 has no NVENC, so videos are encoded with
   libx264.

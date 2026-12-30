@@ -31,10 +31,11 @@ for root in "$ASPIRE_ROOT" "$WBC" "$TRT" "$GGX"; do
 done
 
 sync() {
-  local root; root="$(ssh "$HOST" "mkdir -p $REMOTE/root$WBC $REMOTE/root$ASPIRE_ROOT && echo \$HOME/$REMOTE/root")"
+  local root; root="$(ssh "$HOST" "mkdir -p $REMOTE/root$WBC $REMOTE/root$ASPIRE_ROOT && chmod 700 $REMOTE && echo \$HOME/$REMOTE/root")"
   # whole trees go over, .gitignore'd venvs included, so local secrets are left out by name
   local rs=(rsync -aR --delete -z --info=stats1 --exclude=__pycache__ --exclude='.env' --exclude='.env.*'
-    --exclude=.aws --exclude=.ssh --exclude=.netrc --exclude='*.pem')
+    --exclude=.aws --exclude=.ssh --exclude=.netrc --exclude='*.pem' --exclude='*.key' --exclude='id_rsa*'
+    --exclude='id_ed25519*' --exclude='id_ecdsa*' --exclude=.git-credentials --exclude=.claude)
   # uv's minor-version links are what the venvs' pythons point at
   "${rs[@]}" /usr/local/cuda-13.0/lib64/libcudart.so.13* /opt/onnxruntime \
     "$TRT"/lib/libnvinfer.so.10* "$TRT"/lib/libnvonnxparser.so.10* "$TRT"/lib/libnvinfer_builder_resource.so.10* \

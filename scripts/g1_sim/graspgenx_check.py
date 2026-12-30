@@ -125,6 +125,8 @@ async def trial(s, truth: ex.SimTruth, index: int, max_tries: int) -> dict:
     # cover it (none, or a gap past 1 s) or whose sim ran slow is void, with the reason.
     health = truth.health(since)
     lowest, rtf, gap = health["lowest_pelvis_m"], health["slowest_rtf"], health["max_gap_s"]
+    # A MuJoCo reset (bad qpos/qvel/qacc) puts the robot back at its start pose: the trial's
+    # physics are lost, a failure of its own (often a hand driven into the case), not a slow sim.
     if math.isnan(lowest):  # not one sample
         reason = "no sim truth"
     elif gap > 1.0:
@@ -135,7 +137,8 @@ async def trial(s, truth: ex.SimTruth, index: int, max_tries: int) -> dict:
         reason = None
     return {
         **result, "fell": lowest < FALLEN_M, "lowest_pelvis_m": round(lowest, 3),
-        "slowest_rtf": round(rtf, 2), "void": reason is not None, "void_reason": reason,
+        "slowest_rtf": round(rtf, 2), "sim_resets": health["sim_resets"],
+        "void": reason is not None, "void_reason": reason,
     }
 
 
@@ -186,7 +189,8 @@ async def _attempt(
     grasps = plan.get("grasps") or (plan.get("result") or {}).get("grasps") or []
     print(f"  plan: {len(grasps)} candidates, {plan.get('diagnostics')}", flush=True)
     if not plan.get("ok") or not grasps:
-        return {**base, "perception_failure": (plan.get("error") or {}).get("message")}
+        error = plan.get("error")  # a dict from the tool, a bare string from the transport
+        return {**base, "perception_failure": error.get("message") if isinstance(error, dict) else error}
     # The reference for re-localizing is where the plan's own mask put the bottle: a second
     # SAM3 call at Home sometimes picks another region (scores 0.01-0.04).
     reference = (plan.get("diagnostics") or {}).get("object_position")
@@ -211,7 +215,9 @@ async def _attempt(
             print(f"  #{rank} raised {(site[2] - p[2]) * 100:.1f} cm to the skill's height", flush=True)
             p = np.array([p[0], p[1], site[2]])
         pre = p - 0.08 * a + [0, 0, 0.04]
-        r = home["terminal_state"]["end_effector_poses"]["right"]
+        r = ((home.get("terminal_state") or {}).get("end_effector_poses") or {}).get("right")
+        if r is None:  # a Home that failed has no pose to start the detours from
+            return {**base, "home_failure": home.get("error")}
         h, home_q = np.asarray(r["position"]), r["quaternion_wxyz"]
         # Each detour is what keeps the hand off the case: with none reached, the next reach
         # would take the path that scraped it, so the candidate is skipped instead.
